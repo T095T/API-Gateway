@@ -8,8 +8,11 @@ UPSTREAM_URL = "http://localhost:9000"
 HOP_BY_HOP = {
     "host", "content-length", "connection", "keep-alive",
     "transfer-encoding", "te", "trailer", "upgrade",
-    "proxy-authenticate", "proxy-authorization",
+    "proxy-authenticate", "proxy-authorization","content-encoding"
 }
+
+# uvicorn adds its own date/server, so drop the upstream's to avoid duplicates
+RESPONSE_DROP = HOP_BY_HOP | {"date", "server"}
 
 @asynccontextmanager
 async def lifespan(app:FastAPI):
@@ -41,13 +44,24 @@ async def gateway(path:str, request:Request):
          params=request.query_params.multi_items(),
          content=await request.body(),
       )
-   except httpx.RequestError as e:
+   except httpx.TimeoutException:
       return Response(
-         content = f"Upstream request failed: {e}",
+         content = "Gateway Timeout: upstream took too long",
+         status_code = 504,
+      )
+   except httpx.TransportError:
+      return Response(
+         content = "Bad Gateway: could not reach upstream",
          status_code = 502,
       )
-   return Response(
+   response = Response(
       content = upstream.content,
       status_code = upstream.status_code,
-      headers = upstream.headers,
-  )
+   )
+   # multi_items() keeps repeated headers (e.g. Set-Cookie) separate
+   for name, value in upstream.headers.multi_items():
+      if name.lower() not in RESPONSE_DROP:
+         response.raw_headers.append(
+            (name.lower().encode("latin-1"), value.encode("latin-1"))
+         )
+   return response
