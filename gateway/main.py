@@ -2,7 +2,7 @@ from fastapi import FastAPI, Request,Response
 from contextlib import asynccontextmanager
 import logging
 import httpx
-from gateway.middleware import request_context_middleware
+from gateway.middleware import request_context_middleware, request_auth_middleware
 
 # one JSON object per line, so keep the log format bare
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -33,7 +33,8 @@ async def lifespan(app:FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 #Define middleware
-app.middleware("http")(request_context_middleware)
+app.middleware("http")(request_auth_middleware)       # inner: runs second
+app.middleware("http")(request_context_middleware)    # outer: runs first, logs everything
 
 
 @app.api_route("/{path:path}",methods=["GET","POST","PUT","DELETE","PATCH","OPTIONS","HEAD"])
@@ -42,7 +43,7 @@ async def gateway(path:str, request:Request):
 
    fwd_headers = [
       (k,v) for k,v in request.headers.items()
-      if k.lower() not in HOP_BY_HOP and k.lower() != "x-request-id"
+      if k.lower() not in HOP_BY_HOP and k.lower() not in ("x-request-id", "x-api-key")
    ]
    # send our (validated) ID instead of whatever the client supplied
    fwd_headers.append(("x-request-id", request.state.request_id))

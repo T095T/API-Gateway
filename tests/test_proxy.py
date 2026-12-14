@@ -1,29 +1,38 @@
+import hashlib
+
 import httpx
 import pytest
 
 from gateway.main import app
 
 
+TEST_KEY = "test-key"
+
+
 @pytest.fixture
-def make_gateway():
+def make_gateway(monkeypatch):
     """Return a function that builds a client talking to the gateway,
     with a fake upstream defined by `handler(request) -> httpx.Response`.
 
     ASGITransport does not run `lifespan`, so we put the upstream client
     on app.state ourselves, with a MockTransport instead of the network.
+    Requests carry a valid API key by default.
     """
-    created = []
+    monkeypatch.setattr("gateway.middleware.KEYS", {
+        hashlib.sha256(TEST_KEY.encode()).hexdigest(): {"client": "tester", "enabled": True},
+        hashlib.sha256(b"off-key").hexdigest(): {"client": "off", "enabled": False},
+    })
 
-    def _make(handler):
-        upstream = httpx.AsyncClient(
+    def _make(handler, api_key=TEST_KEY):
+        app.state.client = httpx.AsyncClient(
             base_url="http://upstream",
             transport=httpx.MockTransport(handler),
         )
-        app.state.client = upstream
-        created.append(upstream)
+        headers = {"X-API-Key": api_key} if api_key else {}
         return httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://gateway",
+            headers=headers,
         )
 
     yield _make
@@ -283,3 +292,81 @@ async def test_unhandled_crash_gives_500_with_request_id_and_is_logged(make_gate
     last = json.loads(gateway_logs[-1].getMessage())
     assert last["status"] == 500
     assert last["request_id"] == r.headers["x-request-id"]
+
+
+# ---- Milestone 4: API keys ----
+
+def _ok(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200)
+
+
+async def test_missing_key_gives_401(make_gateway):
+    async with make_gateway(_ok, api_key=None) as gw:
+        r = await gw.get("/x")
+    assert r.status_code == 401
+    assert r.headers["www-authenticate"]
+
+
+async def test_wrong_key_gives_401(make_gateway):
+    async with make_gateway(_ok, api_key="nope") as gw:
+        r = await gw.get("/x")
+    assert r.status_code == 401
+
+
+async def test_disabled_client_gives_403(make_gateway):
+    async with make_gateway(_ok, api_key="off-key") as gw:
+        r = await gw.get("/x")
+    assert r.status_code == 403
+
+
+async def test_valid_key_passes_and_is_not_forwarded(make_gateway):
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["key"] = request.headers.get("x-api-key")
+        return httpx.Response(200)
+
+    async with make_gateway(handler) as gw:
+        r = await gw.get("/x")
+
+    assert r.status_code == 200
+    assert seen["key"] is None  # the upstream never sees the client's key
+
+
+async def test_rejected_request_never_reaches_upstream(make_gateway):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200)
+
+    async with make_gateway(handler, api_key="nope") as gw:
+        await gw.get("/x")
+
+    assert calls == []
+
+
+async def test_401_is_logged_with_request_id_and_without_the_key(make_gateway, caplog):
+    import json
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="gateway"):
+        async with make_gateway(_ok, api_key="super-secret-wrong-key") as gw:
+            r = await gw.get("/x")
+
+    logs = [rec.getMessage() for rec in caplog.records if rec.name == "gateway"]
+    assert json.loads(logs[-1])["status"] == 401
+    assert json.loads(logs[-1])["request_id"] == r.headers["x-request-id"]
+    assert all("super-secret-wrong-key" not in line for line in logs)
+
+
+async def test_client_id_is_logged_for_valid_key(make_gateway, caplog):
+    import json
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="gateway"):
+        async with make_gateway(_ok) as gw:
+            await gw.get("/x")
+
+    log = json.loads([r for r in caplog.records if r.name == "gateway"][-1].getMessage())
+    assert log["client_id"] == "tester"
