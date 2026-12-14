@@ -1,6 +1,11 @@
 from fastapi import FastAPI, Request,Response
 from contextlib import asynccontextmanager
+import logging
 import httpx
+from gateway.middleware import request_context_middleware
+
+# one JSON object per line, so keep the log format bare
+logging.basicConfig(level=logging.INFO, format="%(message)s")
 
 
 UPSTREAM_URL = "http://localhost:9000"
@@ -27,6 +32,9 @@ async def lifespan(app:FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+#Define middleware
+app.middleware("http")(request_context_middleware)
+
 
 @app.api_route("/{path:path}",methods=["GET","POST","PUT","DELETE","PATCH","OPTIONS","HEAD"])
 async def gateway(path:str, request:Request):
@@ -34,8 +42,10 @@ async def gateway(path:str, request:Request):
 
    fwd_headers = [
       (k,v) for k,v in request.headers.items()
-      if k.lower() not in HOP_BY_HOP
+      if k.lower() not in HOP_BY_HOP and k.lower() != "x-request-id"
    ]
+   # send our (validated) ID instead of whatever the client supplied
+   fwd_headers.append(("x-request-id", request.state.request_id))
    try:
       upstream = await client.request(
          method=request.method,
@@ -45,15 +55,18 @@ async def gateway(path:str, request:Request):
          content=await request.body(),
       )
    except httpx.TimeoutException:
+      request.state.upstream = "timeout"
       return Response(
          content = "Gateway Timeout: upstream took too long",
          status_code = 504,
       )
    except httpx.TransportError:
+      request.state.upstream = "unreachable"
       return Response(
          content = "Bad Gateway: could not reach upstream",
          status_code = 502,
       )
+   request.state.upstream = upstream.status_code
    response = Response(
       content = upstream.content,
       status_code = upstream.status_code,
