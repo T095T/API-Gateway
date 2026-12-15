@@ -43,7 +43,7 @@ async def gateway(path:str, request:Request):
 
    fwd_headers = [
       (k,v) for k,v in request.headers.items()
-      if k.lower() not in HOP_BY_HOP and k.lower() not in ("x-request-id", "x-api-key")
+      if k.lower() not in HOP_BY_HOP and k.lower() not in ("x-request-id", "x-api-key", "authorization")
    ]
    # send our (validated) ID instead of whatever the client supplied
    fwd_headers.append(("x-request-id", request.state.request_id))

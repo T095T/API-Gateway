@@ -1,12 +1,17 @@
+import base64
 import hashlib
+import json
+import time
 
 import httpx
+import jwt as pyjwt
 import pytest
 
 from gateway.main import app
 
 
 TEST_KEY = "test-key"
+TEST_JWT_SECRET = "s" * 40
 
 
 @pytest.fixture
@@ -22,6 +27,7 @@ def make_gateway(monkeypatch):
         hashlib.sha256(TEST_KEY.encode()).hexdigest(): {"client": "tester", "enabled": True},
         hashlib.sha256(b"off-key").hexdigest(): {"client": "off", "enabled": False},
     })
+    monkeypatch.setattr("gateway.middleware.JWT_SECRET", TEST_JWT_SECRET)
 
     def _make(handler, api_key=TEST_KEY):
         app.state.client = httpx.AsyncClient(
@@ -370,3 +376,99 @@ async def test_client_id_is_logged_for_valid_key(make_gateway, caplog):
 
     log = json.loads([r for r in caplog.records if r.name == "gateway"][-1].getMessage())
     assert log["client_id"] == "tester"
+
+
+# ---- Milestone 4: JWT ----
+
+def _token(secret=TEST_JWT_SECRET, **overrides):
+    now = int(time.time())
+    claims = {"sub": "tester", "iat": now, "exp": now + 3600, **overrides}
+    return pyjwt.encode(claims, secret, algorithm="HS256")
+
+
+def _bearer(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def test_valid_token_passes(make_gateway):
+    async with make_gateway(_ok, api_key=None) as gw:
+        r = await gw.get("/x", headers=_bearer(_token()))
+    assert r.status_code == 200
+
+
+async def test_expired_token_gives_401(make_gateway):
+    token = _token(exp=int(time.time()) - 10)
+    async with make_gateway(_ok, api_key=None) as gw:
+        r = await gw.get("/x", headers=_bearer(token))
+    assert r.status_code == 401
+
+
+async def test_token_signed_with_other_secret_gives_401(make_gateway):
+    token = _token(secret="x" * 40)
+    async with make_gateway(_ok, api_key=None) as gw:
+        r = await gw.get("/x", headers=_bearer(token))
+    assert r.status_code == 401
+
+
+async def test_tampered_token_gives_401(make_gateway):
+    header, _, signature = _token().split(".")
+    evil = base64.urlsafe_b64encode(
+        json.dumps({"sub": "admin", "exp": int(time.time()) + 3600}).encode()
+    ).rstrip(b"=").decode()
+    async with make_gateway(_ok, api_key=None) as gw:
+        r = await gw.get("/x", headers=_bearer(f"{header}.{evil}.{signature}"))
+    assert r.status_code == 401
+
+
+async def test_alg_none_token_gives_401(make_gateway):
+    token = pyjwt.encode(
+        {"sub": "admin", "exp": int(time.time()) + 3600}, None, algorithm="none"
+    )
+    async with make_gateway(_ok, api_key=None) as gw:
+        r = await gw.get("/x", headers=_bearer(token))
+    assert r.status_code == 401
+
+
+async def test_token_without_exp_gives_401(make_gateway):
+    token = pyjwt.encode({"sub": "tester"}, TEST_JWT_SECRET, algorithm="HS256")
+    async with make_gateway(_ok, api_key=None) as gw:
+        r = await gw.get("/x", headers=_bearer(token))
+    assert r.status_code == 401
+
+
+async def test_token_and_api_key_together_is_rejected(make_gateway):
+    async with make_gateway(_ok) as gw:  # default client already sends a valid key
+        r = await gw.get("/x", headers=_bearer(_token()))
+    assert r.status_code == 401
+
+
+async def test_jwt_disabled_without_secret(make_gateway, monkeypatch):
+    monkeypatch.setattr("gateway.middleware.JWT_SECRET", None)
+    async with make_gateway(_ok, api_key=None) as gw:
+        r = await gw.get("/x", headers=_bearer(_token()))
+    assert r.status_code == 401
+
+
+async def test_authorization_header_is_not_forwarded(make_gateway):
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["auth"] = request.headers.get("authorization")
+        return httpx.Response(200)
+
+    async with make_gateway(handler, api_key=None) as gw:
+        await gw.get("/x", headers=_bearer(_token()))
+    assert seen["auth"] is None
+
+
+async def test_token_is_never_logged_and_sub_becomes_client_id(make_gateway, caplog):
+    import logging
+
+    token = _token()
+    with caplog.at_level(logging.INFO, logger="gateway"):
+        async with make_gateway(_ok, api_key=None) as gw:
+            await gw.get("/x", headers=_bearer(token))
+
+    logs = [r.getMessage() for r in caplog.records if r.name == "gateway"]
+    assert json.loads(logs[-1])["client_id"] == "tester"
+    assert all(token not in line for line in logs)
